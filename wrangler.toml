@@ -4,5 +4,5 @@ compatibility_date = "2026-11-28"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "nexora_database"
-database_id = "1923f918-dba3-4f0b-8ba2-af7cc4389e47"
+database_name = "nexora_ai_database"
+database_id = "fb66be0d-0f11-4d19-839b-923d3d9bfcdc"
