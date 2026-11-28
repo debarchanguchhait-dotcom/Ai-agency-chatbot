@@ -1,41 +1,41 @@
 
 const MODEL = "gemini-2.5-flash";
+const MAX_HISTORY = 12;
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("AI Agency Chatbot is running!");
+      return new Response("AI Agency Chatbot with Memory is running!");
     }
 
-    // Check required secrets
-    if (!env.BOT_TOKEN || !env.GEMINI_API_KEY || !env.WEBHOOK_PATH) {
-      return new Response("Missing required Cloudflare secrets.", {
+    if (
+      !env.BOT_TOKEN ||
+      !env.GEMINI_API_KEY ||
+      !env.WEBHOOK_PATH ||
+      !env.DB
+    ) {
+      return new Response("Missing required secrets or DB binding.", {
         status: 500
       });
     }
 
     const webhookPath = String(env.WEBHOOK_PATH).trim();
 
-    // Activate Telegram webhook securely
+    // Activate Telegram webhook
     if (request.method === "GET" && url.pathname === "/setup") {
-      const suppliedKey = url.searchParams.get("key");
-
-      if (suppliedKey !== webhookPath) {
+      if (url.searchParams.get("key") !== webhookPath) {
         return new Response("Unauthorized", { status: 401 });
       }
 
-      const webhookUrl =
-        `${url.origin}/${webhookPath}/telegram`;
+      const webhookUrl = `${url.origin}/${webhookPath}/telegram`;
 
-      const telegramResponse = await fetch(
+      const result = await fetch(
         `https://api.telegram.org/bot${env.BOT_TOKEN}/setWebhook`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             url: webhookUrl,
             secret_token: webhookPath
@@ -43,10 +43,8 @@ export default {
         }
       );
 
-      return new Response(await telegramResponse.text(), {
-        headers: {
-          "Content-Type": "application/json"
-        }
+      return new Response(await result.text(), {
+        headers: { "Content-Type": "application/json" }
       });
     }
 
@@ -55,32 +53,32 @@ export default {
       request.method === "POST" &&
       url.pathname === `/${webhookPath}/telegram`
     ) {
-      const telegramSecret = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token"
-      );
-
-      if (telegramSecret !== webhookPath) {
+      if (
+        request.headers.get("X-Telegram-Bot-Api-Secret-Token") !==
+        webhookPath
+      ) {
         return new Response("Unauthorized", { status: 401 });
       }
 
+      let message;
+
       try {
         const update = await request.json();
-        const message = update.message;
+        message = update.message;
 
-        if (!message?.text || !message?.chat?.id) {
+        if (!message?.text || !message.chat?.id) {
           return new Response("OK");
         }
 
-        const chatId = message.chat.id;
+        const chatId = String(message.chat.id);
         const userMessage = message.text.trim();
 
         if (userMessage === "/start") {
           await sendTelegram(
             env.BOT_TOKEN,
             chatId,
-            "Welcome to AI Agency Chatbot!\n\nI am powered by Google Gemini AI. Send me a message to get started.\n\nCommands:\n/start - Start the bot\n/help - Help"
+            "Welcome to AI Agency Chatbot!\n\nI'm powered by Gemini AI and can remember our recent conversation.\n\nCommands:\n/start - Start\n/help - Help\n/reset - Clear conversation memory"
           );
-
           return new Response("OK");
         }
 
@@ -88,30 +86,80 @@ export default {
           await sendTelegram(
             env.BOT_TOKEN,
             chatId,
-            "I'm your AI assistant. Ask me questions about AI, business, technology, marketing, automation and more."
+            "Ask me about AI, business, automation, marketing and technology.\n\nUse /reset to clear your conversation memory."
           );
-
           return new Response("OK");
         }
 
+        if (userMessage === "/reset") {
+          await env.DB.prepare(
+            "DELETE FROM nexora_sessions WHERE telegram_chat_id = ?"
+          ).bind(chatId).run();
+
+          await sendTelegram(
+            env.BOT_TOKEN,
+            chatId,
+            "Your conversation memory has been cleared."
+          );
+          return new Response("OK");
+        }
+
+        // Load this user's conversation history
+        const saved = await env.DB.prepare(
+          "SELECT conversation_history FROM nexora_sessions WHERE telegram_chat_id = ?"
+        ).bind(chatId).first();
+
+        let history = [];
+
+        try {
+          history = saved?.conversation_history
+            ? JSON.parse(saved.conversation_history)
+            : [];
+        } catch {
+          history = [];
+        }
+
+        if (!Array.isArray(history)) {
+          history = [];
+        }
+
+        // Generate answer using conversation history
         const answer = await askGemini(
           env.GEMINI_API_KEY,
+          history,
           userMessage
         );
 
-        await sendTelegram(
-          env.BOT_TOKEN,
-          chatId,
-          answer
+        // Save both sides of the conversation
+        history.push(
+          { role: "user", parts: [{ text: userMessage }] },
+          { role: "model", parts: [{ text: answer }] }
         );
 
+        history = history.slice(-MAX_HISTORY);
+
+        await env.DB.prepare(`
+          INSERT INTO nexora_sessions
+            (telegram_chat_id, conversation_history, updated_at)
+          VALUES (?, ?, CURRENT_TIMESTAMP)
+          ON CONFLICT(telegram_chat_id)
+          DO UPDATE SET
+            conversation_history = excluded.conversation_history,
+            updated_at = CURRENT_TIMESTAMP
+        `).bind(
+          chatId,
+          JSON.stringify(history)
+        ).run();
+
+        await sendTelegram(env.BOT_TOKEN, chatId, answer);
+
       } catch (error) {
-        console.error("Telegram processing error:", error);
+        console.error("Bot error:", error);
 
         if (message?.chat?.id) {
           await sendTelegram(
             env.BOT_TOKEN,
-            message.chat.id,
+            String(message.chat.id),
             "Sorry, something went wrong. Please try again."
           );
         }
@@ -125,8 +173,16 @@ export default {
 };
 
 
-// Gemini AI
-async function askGemini(apiKey, message) {
+// Gemini AI with conversation memory
+async function askGemini(apiKey, history, message) {
+  const contents = [
+    ...history,
+    {
+      role: "user",
+      parts: [{ text: message }]
+    }
+  ];
+
   const response = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
     {
@@ -137,21 +193,12 @@ async function askGemini(apiKey, message) {
       },
       body: JSON.stringify({
         system_instruction: {
-          parts: [
-            {
-              text:
-                "You are a professional AI agency assistant. Help users with AI, automation, business, marketing, technology and productivity. Be accurate, clear, friendly and concise. Never invent facts."
-            }
-          ]
+          parts: [{
+            text:
+              "You are a professional AI agency assistant. Help users with AI, automation, business, marketing, technology and productivity. Remember the conversation context provided. Be accurate, clear, friendly and concise. Never invent facts."
+          }]
         },
-        contents: [
-          {
-            role: "user",
-            parts: [
-              { text: message }
-            ]
-          }
-        ],
+        contents,
         generationConfig: {
           temperature: 0.7,
           maxOutputTokens: 800
@@ -163,7 +210,7 @@ async function askGemini(apiKey, message) {
   const data = await response.json();
 
   if (!response.ok) {
-    console.error("Gemini API error:", data);
+    console.error("Gemini error:", data);
     throw new Error("Gemini API request failed");
   }
 
@@ -172,11 +219,15 @@ async function askGemini(apiKey, message) {
     .join("")
     .trim();
 
-  return answer || "I couldn't generate a response. Please try again.";
+  if (!answer) {
+    throw new Error("Gemini returned an empty response");
+  }
+
+  return answer;
 }
 
 
-// Send Telegram message
+// Send Telegram messages
 async function sendTelegram(token, chatId, message) {
   const chunks = message.match(/[\s\S]{1,4000}/g) || [
     "No response available."
@@ -187,9 +238,7 @@ async function sendTelegram(token, chatId, message) {
       `https://api.telegram.org/bot${token}/sendMessage`,
       {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chat_id: chatId,
           text: chunk
@@ -198,7 +247,7 @@ async function sendTelegram(token, chatId, message) {
     );
 
     if (!response.ok) {
-      console.error("Telegram send error:", await response.text());
+      console.error("Telegram error:", await response.text());
     }
   }
 }
